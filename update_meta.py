@@ -18,6 +18,45 @@ HEADERS = {
 
 
 # ==========================================
+# 工具函式：安全提取多語系字串與數值
+# ==========================================
+def extract_text(val, prefer_lang: str = "zh", default: str = "") -> str:
+    """若欄位是多語系 dict，優先取出繁中或英文；若已是字串則直接回傳"""
+    if isinstance(val, str):
+        return val.strip()
+    if isinstance(val, dict):
+        # 依優先順序尋找語系鍵值
+        if prefer_lang == "zh":
+            keys = ("zh-tw", "zh_tw", "zh-TW", "zh_TW", "zh", "tw", "en", "en-us", "en_US")
+        else:
+            keys = ("en", "en-us", "en_US", "zh-tw", "zh_tw", "zh-TW")
+
+        lower_map = {k.lower(): v for k, v in val.items() if isinstance(v, str) and v.strip()}
+        for k in keys:
+            if k.lower() in lower_map:
+                return lower_map[k.lower()].strip()
+        # 若都不符合，回傳第一個非空字串
+        for v in val.values():
+            if isinstance(v, str) and v.strip():
+                return v.strip()
+    return str(val).strip() if val is not None else default
+
+
+def safe_float(val, default: float = 0.0) -> float:
+    """安全轉換百分比或浮點數"""
+    if val is None:
+        return default
+    if isinstance(val, (int, float)):
+        return float(val)
+    if isinstance(val, str):
+        try:
+            return float(val.replace("%", "").strip())
+        except ValueError:
+            return default
+    return default
+
+
+# ==========================================
 # 1. Riot Data Dragon & CommunityDragon (繁中對照表)
 # ==========================================
 def fetch_latest_patch() -> str:
@@ -27,14 +66,12 @@ def fetch_latest_patch() -> str:
 
 
 def fetch_ddragon_zh_tw(patch: str) -> tuple[dict, dict]:
-    """取得繁體中文英雄與裝備名稱對照表"""
     champ_url = f"https://ddragon.leagueoflegends.com/cdn/{patch}/data/zh_TW/champion.json"
     item_url = f"https://ddragon.leagueoflegends.com/cdn/{patch}/data/zh_TW/item.json"
 
     champs_raw = requests.get(champ_url, timeout=10).json()["data"]
     items_raw = requests.get(item_url, timeout=10).json()["data"]
 
-    # 支援用英文 key (如 MonkeyKing) 或英文名 (如 Wukong) 查詢繁中名
     champions = {}
     for key, val in champs_raw.items():
         champions[key] = val["name"]
@@ -45,7 +82,6 @@ def fetch_ddragon_zh_tw(patch: str) -> tuple[dict, dict]:
 
 
 def fetch_cdragon_augments_zh_tw() -> dict:
-    """從 CommunityDragon 取得繁中增幅名稱（同時建立 ID 與英文名索引）"""
     resp = requests.get(CDRAGON_AUGMENTS_URL, timeout=15)
     resp.raise_for_status()
     data = resp.json()
@@ -71,9 +107,6 @@ def fetch_cdragon_augments_zh_tw() -> dict:
 # 2. 解析 arammayhem.com 開放資料索引
 # ==========================================
 def extract_latest_urls(index_data: dict) -> dict:
-    """
-    自動從 index.json 尋找最新版本的 champions / augments / combos / items JSON 網址
-    """
     urls = {}
     latest = index_data.get("latest", index_data)
 
@@ -108,7 +141,6 @@ def fetch_json_safe(url: str | None) -> list | dict:
     resp = requests.get(url, headers=HEADERS, timeout=15)
     resp.raise_for_status()
     data = resp.json()
-    # 若外層包在 data / items / rows 鍵值內，自動展開
     if isinstance(data, dict):
         for k in ("data", "items", "augments", "champions", "combos", "rows"):
             if k in data and isinstance(data[k], list):
@@ -117,7 +149,6 @@ def fetch_json_safe(url: str | None) -> list | dict:
 
 
 def rank_to_tier(pick_rate: float, rank: int | None = None) -> str:
-    """依選取率或排名計算分級（因 Riot 政策不公開增幅勝率）"""
     if rank is not None and rank > 0:
         if rank <= 10:
             return "S+"
@@ -160,37 +191,46 @@ def main():
     raw_combos = fetch_json_safe(urls.get("combos"))
     raw_items = fetch_json_safe(urls.get("items"))
 
-    # 整理全域熱門增幅清單（依選取率排序）
+    # 整理全域熱門增幅清單
     global_augments = []
     if isinstance(raw_augments, list):
         for aug in raw_augments:
             if not isinstance(aug, dict):
                 continue
             aug_id = str(aug.get("id") or aug.get("augmentId") or "")
-            raw_name = aug.get("name") or aug.get("augment") or f"Augment #{aug_id}"
-            pr = float(aug.get("pickRate") or aug.get("pick_rate") or 0)
-            rank = aug.get("pickRateRank") or aug.get("pick_rate_rank")
+            raw_name_field = aug.get("name") or aug.get("augment")
 
-            zh_info = augments_zh.get(aug_id) or augments_zh.get(raw_name.lower())
-            display_name = zh_info["name"] if zh_info else raw_name
+            zh_name = extract_text(raw_name_field, prefer_lang="zh")
+            en_name = extract_text(raw_name_field, prefer_lang="en")
+
+            pr = safe_float(aug.get("pickRate") or aug.get("pick_rate"))
+            # 若原始選取率是小數（如 0.142），轉為百分比（14.2）
+            if 0 < pr <= 1.0:
+                pr *= 100.0
+
+            rank_raw = aug.get("pickRateRank") or aug.get("pick_rate_rank")
+            rank = int(rank_raw) if isinstance(rank_raw, (int, float)) else None
+
+            zh_info = augments_zh.get(aug_id) or augments_zh.get(en_name.lower())
+            display_name = (zh_info["name"] if zh_info else zh_name) or f"Augment #{aug_id}"
 
             global_augments.append({
                 "name": display_name,
-                "tier": rank_to_tier(pr, int(rank) if rank else None),
-                "win_rate": "未公開(Riot限制)",
+                "tier": rank_to_tier(pr, rank),
+                "win_rate": f"熱門第 {rank} 名" if rank else "未公開",
                 "pick_rate": f"{round(pr, 1)}%",
                 "recommended_build": ["依對局陣容調整核心裝"]
             })
 
-    global_augments.sort(key=lambda x: float(x["pick_rate"].strip("%")), reverse=True)
+    global_augments.sort(key=lambda x: safe_float(x["pick_rate"]), reverse=True)
 
-    # 整理熱門裝備清單（取前 5 件作為預設出裝參考）
+    # 整理熱門裝備清單
     top_items = []
     if isinstance(raw_items, list):
         for it in raw_items[:5]:
             if isinstance(it, dict):
                 it_id = str(it.get("id") or it.get("itemId") or "")
-                it_name = items_zh.get(it_id) or it.get("name") or it_id
+                it_name = items_zh.get(it_id) or extract_text(it.get("name"), prefer_lang="zh") or it_id
                 if it_name:
                     top_items.append(it_name)
 
@@ -200,24 +240,32 @@ def main():
         for cb in raw_combos:
             if not isinstance(cb, dict):
                 continue
-            champ_key = cb.get("champion") or cb.get("championId") or cb.get("championName") or ""
-            title = cb.get("name") or cb.get("title") or "推薦套路"
-            desc = cb.get("description") or cb.get("summary") or ""
-            aug_list = cb.get("augments") or []
-            combo_text = f"【{title}】" + (" + ".join(map(str, aug_list)) if aug_list else "") + (f"：{desc}" if desc else "")
+            champ_key = extract_text(
+                cb.get("champion") or cb.get("championId") or cb.get("championName"),
+                prefer_lang="en"
+            )
+            title = extract_text(cb.get("name") or cb.get("title"), prefer_lang="zh", default="推薦套路")
+            desc = extract_text(cb.get("description") or cb.get("summary"), prefer_lang="zh")
+            aug_list = [extract_text(a, prefer_lang="zh") for a in (cb.get("augments") or [])]
+
+            combo_text = f"【{title}】"
+            if aug_list:
+                combo_text += " + ".join(aug_list)
+            if desc:
+                combo_text += f"：{desc}"
+
             if champ_key:
                 combos_by_champ.setdefault(champ_key, []).append(combo_text)
 
-    # 組合最終給 hextech_overlay.py 讀取的 JSON 結構
+    # 組合最終 JSON
     final_output = {
-        "patch": index_data.get("latestPatch") or patch,
+        "patch": extract_text(index_data.get("latestPatch"), default=patch) or patch,
         "updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
         "attribution": "Data: arammayhem.com (CC BY 4.0)",
         "champions": {}
     }
 
     for champ_key, champ_zh in champs_zh.items():
-        # 略過重複的中文 key
         if not champ_key.isascii():
             continue
         final_output["champions"][champ_key] = {
